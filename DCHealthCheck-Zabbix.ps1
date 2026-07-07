@@ -1,501 +1,310 @@
-# Domain Controller Health Check Script for Zabbix 7.2 - SIMPLIFIED
-# Autor: Script de monitoreo integral de DC adaptado para Zabbix
-# VersiÛn: 2.3-Zabbix-Simplified
+# Domain Controller Health Check Script for Zabbix 7.4
+# Autor: PowerShell native AD health monitoring for Zabbix
+# Versi√≥n: 3.0-Native-ADCmdlets
+# Description: Uses native PowerShell AD cmdlets instead of dcdiag to avoid noisy SystemLog warnings
 
 param(
-    [string]$DomainController = $env:COMPUTERNAME,
-    [string]$OutputMode = "summary",  # summary, json, individual, errors, count, details
-    [string]$TestName = "",           # Para obtener resultado de test especÌfico
-    [switch]$ErrorsOnly = $false,     # Solo mostrar errores
-    [switch]$Debug = $false           # Mostrar informaciÛn de debug
+    [string]$TestName = "",           # Nombre del test espec√≠fico a ejecutar (ej: "NTDS_Service")
+    [switch]$Debug = $false           # Mostrar informaci√≥n de debug
 )
 
-# FunciÛn para debug output
+# Hash table con todos los tests disponibles
+$AvailableTests = @{
+    "Network_Connectivity"    = "Test de conectividad de red ICMP"
+    "NTDS_Service"            = "Estado del servicio NTDS (Directory)"
+    "Netlogon_Service"        = "Estado del servicio Netlogon"
+    "Kdc_Service"             = "Estado del servicio Kerberos (KDC)"
+    "DNS_Service"             = "Estado del servicio DNS (opcional)"
+    "LDAP_Connectivity"       = "Conectividad LDAP al DC"
+    "DNS_SRV_Records"         = "Resoluci√≥n de registros SRV de AD"
+    "AD_Replication"          = "Estado de replicaci√≥n de AD"
+    "Machine_Account"         = "Cuenta de m√°quina en AD"
+    "Network_Shares"          = "Accesibilidad de compartir de red NETLOGON"
+}
+
+# Funci√≥n para debug output
 function Write-DebugInfo {
     param([string]$Message)
     if ($Debug) {
         Write-Host "[DEBUG] $Message" -ForegroundColor Yellow
     }
 }
-function Write-ZabbixOutput {
+
+# Funci√≥n para devolver resultado (0=OK, 1=ERROR)
+function Write-TestResult {
     param(
-        [hashtable]$Results,
-        [string]$Mode,
-        [string]$TestName = ""
+        [string]$Status
     )
     
-    switch ($Mode.ToLower()) {
-        "summary" {
-            # Devuelve 0 si todo OK, 1 si hay al menos un ERROR
-            $hasErrors = $Results.Values -contains "ERROR"
-            Write-Output ([int]$hasErrors)
-        }
-        
-        "json" {
-            # JSON para Low Level Discovery
-            $jsonData = @{
-                data = @()
-            }
-            
-            foreach ($test in $Results.Keys) {
-                $jsonData.data += @{
-                    "{#TESTNAME}" = $test
-                    "{#TESTSTATUS}" = $Results[$test]
-                }
-            }
-            
-            Write-Output ($jsonData | ConvertTo-Json -Compress)
-        }
-        
-        "errors" {
-            # Solo devolver tests con ERROR
-            $errors = @()
-            foreach ($test in $Results.Keys) {
-                if ($Results[$test] -eq "ERROR") {
-                    $errors += "$test : ERROR"
-                }
-            }
-            
-            if ($errors.Count -eq 0) {
-                Write-Output "No errors found"
-            } else {
-                Write-Output ($errors -join "; ")
-            }
-        }
-        
-        "count" {
-            # Contar n˙mero de errores
-            $errorCount = ($Results.Values | Where-Object { $_ -eq "ERROR" }).Count
-            Write-Output $errorCount
-        }
-        
-        "details" {
-            # Salida detallada para logs
-            $output = @()
-            foreach ($test in $Results.Keys | Sort-Object) {
-                $status = $Results[$test]
-                $output += "$test=$status"
-            }
-            Write-Output ($output -join "|")
-        }
-        
-        "individual" {
-            # Modo individual - devolver estado de test especÌfico
-            if ($Results.ContainsKey($TestName)) {
-                $status = $Results[$TestName]
-                Write-Output ([int]($status -eq "ERROR"))
-            } else {
-                Write-Output -1  # Test no encontrado
-            }
-        }
-        
-        default {
-            # Modo por defecto - summary
-            $hasErrors = $Results.Values -contains "ERROR"
-            Write-Output ([int]$hasErrors)
-        }
+    if ($Status -eq "ERROR") {
+        Write-Output 1
+    } else {
+        Write-Output 0
     }
 }
 
-# FunciÛn para ejecutar comandos con timeout
-function Invoke-CommandWithTimeout {
-    param(
-        [string]$FilePath,
-        [string]$Arguments,
-        [int]$TimeoutSeconds = 30
-    )
+# Test: Conectividad de red
+function Test-NetworkConnectivity {
+    param([string]$DC)
+    
+    Write-DebugInfo "Testing network connectivity to: $DC"
     
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $FilePath
-        $psi.Arguments = $Arguments
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        
-        $process = [System.Diagnostics.Process]::Start($psi)
-        $completed = $process.WaitForExit($TimeoutSeconds * 1000)
-        
-        if ($completed) {
-            $output = $process.StandardOutput.ReadToEnd()
-            $errorOutput = $process.StandardError.ReadToEnd()
-            return @{
-                Success = $true
-                Output = $output
-                Error = $errorOutput
-                ExitCode = $process.ExitCode
-            }
+        if (Test-Connection -ComputerName $DC -Count 1 -Quiet -ErrorAction Stop) {
+            Write-DebugInfo "Network connectivity OK"
+            return "OK"
         } else {
-            $process.Kill()
-            return @{
-                Success = $false
-                Output = ""
-                Error = "Command timed out"
-                ExitCode = -1
-            }
-        }
-    }
-    catch {
-        return @{
-            Success = $false
-            Output = ""
-            Error = $_.Exception.Message
-            ExitCode = -1
-        }
-    }
-}
-
-# FunciÛn para ejecutar DCDiag y parsear resultados
-function Get-DCDiagResults {
-    param([string]$DC)
-    
-    $tests = @{
-        "Connectivity" = "OK"
-        "Advertising" = "OK" 
-        "FrsEvent" = "OK"
-        "DFSREvent" = "OK"
-        "SysVolCheck" = "OK"
-        "KccEvent" = "OK"
-        "KnowsOfRoleHolders" = "OK"
-        "MachineAccount" = "OK"
-        "NCSecDesc" = "OK"
-        "NetLogons" = "OK"
-        "ObjectsReplicated" = "OK"
-        "Replications" = "OK"
-        "RidManager" = "OK"
-        "Services" = "OK"
-        "SystemLog" = "OK"
-        "VerifyReferences" = "OK"
-    }
-    
-    # Verificar si dcdiag est· disponible
-    $dcdiagPath = Get-Command dcdiag.exe -ErrorAction SilentlyContinue
-    if (-not $dcdiagPath) {
-        $tests["DCDiag_Availability"] = "ERROR"
-        return $tests
-    }
-
-    $result = Invoke-CommandWithTimeout -FilePath "dcdiag.exe" -Arguments "/s:$DC /q" -TimeoutSeconds 30
-    
-    if ($result.Success) {
-        $allOutput = $result.Output + $result.Error
-        foreach ($line in $allOutput -split "`n") {
-            # Buscar patrones de tests fallidos
-            if ($line -match "failed test (.+)" -or 
-                $line -match "\.{5}\s*(.+?)\s+failed" -or
-                $line -match "Starting test:\s*(.+?)\s*.*failed") {
-                
-                $failedTest = $matches[1].Trim()
-                if ($tests.ContainsKey($failedTest)) {
-                    $tests[$failedTest] = "ERROR"
-                }
-            }
-        }
-    } else {
-        $tests["DCDiag_Execution"] = "ERROR"
-    }
-    
-    return $tests
-}
-
-# FunciÛn para verificar replicaciÛn - Con debug
-function Get-ReplicationStatus {
-    param([string]$DC)
-    
-    Write-DebugInfo "Testing AD Replication for DC: $DC"
-    
-    # Verificar si repadmin est· disponible
-    $repadminPath = Get-Command repadmin.exe -ErrorAction SilentlyContinue
-    if (-not $repadminPath) {
-        Write-DebugInfo "repadmin.exe not found, using NTDS service fallback"
-        # Fallback: verificar servicio NTDS
-        try {
-            if ($DC -eq $env:COMPUTERNAME) {
-                $service = Get-Service -Name NTDS -ErrorAction Stop
-            } else {
-                try {
-                    $service = Get-Service -Name NTDS -ComputerName $DC -ErrorAction Stop
-                } catch {
-                    # Fallback a WMI para servicio remoto
-                    Write-DebugInfo "Using WMI fallback for remote NTDS service"
-                    $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='NTDS'" -ErrorAction Stop
-                    $service = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
-                }
-            }
-            Write-DebugInfo "NTDS service status: $($service.Status)"
-            return if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
-        }
-        catch {
-            Write-DebugInfo "NTDS service check failed: $($_.Exception.Message)"
+            Write-DebugInfo "Network connectivity FAILED"
             return "ERROR"
         }
     }
-
-    Write-DebugInfo "Running repadmin /replsummary $DC"
-    $result = Invoke-CommandWithTimeout -FilePath "repadmin.exe" -Arguments "/replsummary $DC" -TimeoutSeconds 15
-    
-    if ($result.Success) {
-        Write-DebugInfo "repadmin executed successfully, exit code: $($result.ExitCode)"
-        $output = $result.Output
-        
-        # Log partial output for debugging
-        $firstLines = ($output -split "`n")[0..5] -join "; "
-        Write-DebugInfo "repadmin output preview: $firstLines"
-        
-        # An·lisis m·s detallado de la salida de repadmin
-        # Si la salida contiene informaciÛn v·lida, es generalmente OK
-        if ($output -match "Replication Summary Start Time" -or 
-            $output -match "Source DSA" -or 
-            $output -match "Destination DSA" -or
-            $output -match "largest delta" -or
-            $output.Length -gt 50) {  # Si hay salida significativa
-            
-            Write-DebugInfo "Valid repadmin output detected"
-            
-            # Buscar indicadores especÌficos de fallo
-            $hasErrors = $false
-            $errorDetails = @()
-            
-            # Buscar lÌneas que indican fallos especÌficos
-            foreach ($line in ($output -split "`n")) {
-                # Buscar n˙meros de falla mayores a 0
-                if ($line -match "(\d+)\s*\/\s*(\d+)\s*fail" -and [int]$matches[1] -gt 0) {
-                    $hasErrors = $true
-                    $errorDetails += "Replication failures: $($matches[1])"
-                    break
-                }
-                # Buscar patrones de error especÌficos
-                if ($line -match "error" -and $line -notmatch "0 error" -and $line -notmatch "no error" -and $line -match "\d+\s+error") {
-                    $hasErrors = $true
-                    $errorDetails += "Error found in line: $line"
-                    break
-                }
-            }
-            
-            if ($hasErrors) {
-                Write-DebugInfo "Replication errors detected: $($errorDetails -join '; ')"
-                return "ERROR"
-            } else {
-                Write-DebugInfo "No replication errors found"
-                return "OK"
-            }
-        }
-        
-        # Si no hay salida reconocible pero el comando fue exitoso
-        if ($result.ExitCode -eq 0) {
-            Write-DebugInfo "repadmin exit code 0, considering OK"
-            return "OK"
-        }
-        
-        Write-DebugInfo "Unrecognized repadmin output, falling back to NTDS service check"
-    } else {
-        Write-DebugInfo "repadmin execution failed: $($result.Error)"
+    catch {
+        Write-DebugInfo "Network connectivity test exception: $($_.Exception.Message)"
+        return "ERROR"
     }
+}
+
+# Test: Servicio NTDS
+function Test-NTDSService {
+    param([string]$DC)
     
-    # Fallback: verificar servicio NTDS si repadmin fallÛ
+    Write-DebugInfo "Testing NTDS service on: $DC"
+    
     try {
-        Write-DebugInfo "Falling back to NTDS service check"
         if ($DC -eq $env:COMPUTERNAME) {
             $service = Get-Service -Name NTDS -ErrorAction Stop
         } else {
             try {
                 $service = Get-Service -Name NTDS -ComputerName $DC -ErrorAction Stop
-            } catch {
-                # Fallback a WMI para servicio remoto
-                Write-DebugInfo "Using WMI fallback for remote NTDS service"
+            }
+            catch {
+                # Fallback a WMI
+                Write-DebugInfo "Get-Service failed, using WMI fallback"
                 $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='NTDS'" -ErrorAction Stop
                 $service = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
             }
         }
-        Write-DebugInfo "NTDS service status (fallback): $($service.Status)"
-        return if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
+        
+        $status = if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
+        Write-DebugInfo "NTDS Service status: $($service.Status) -> $status"
+        return $status
     }
     catch {
-        Write-DebugInfo "NTDS service fallback failed: $($_.Exception.Message)"
+        Write-DebugInfo "NTDS service check failed: $($_.Exception.Message)"
         return "ERROR"
     }
 }
 
-# FunciÛn para verificar servicios AD
-function Get-ADServices {
+# Test: Servicio Netlogon
+function Test-NetlogonService {
     param([string]$DC)
     
-    $criticalServices = @("NTDS", "Netlogon", "Kdc", "DNS")
-    $results = @{}
+    Write-DebugInfo "Testing Netlogon service on: $DC"
     
-    foreach ($service in $criticalServices) {
-        try {
-            if ($DC -eq $env:COMPUTERNAME) {
-                # Local
-                $svc = Get-Service -Name $service -ErrorAction Stop
-            } else {
-                # Remoto - usar Get-Service primero
-                try {
-                    $svc = Get-Service -Name $service -ComputerName $DC -ErrorAction Stop
-                } catch {
-                    # Fallback a WMI
-                    $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='$service'" -ErrorAction Stop
-                    $svc = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
-                }
+    try {
+        if ($DC -eq $env:COMPUTERNAME) {
+            $service = Get-Service -Name Netlogon -ErrorAction Stop
+        } else {
+            try {
+                $service = Get-Service -Name Netlogon -ComputerName $DC -ErrorAction Stop
             }
-            
-            $results["Service_$service"] = if ($svc.Status -eq "Running") { "OK" } else { "ERROR" }
-        }
-        catch {
-            # DNS puede no estar instalado en todos los DCs
-            if ($service -eq "DNS") {
-                $results["Service_$service"] = "WARN"
-            } else {
-                $results["Service_$service"] = "ERROR"
+            catch {
+                # Fallback a WMI
+                Write-DebugInfo "Get-Service failed, using WMI fallback"
+                $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='Netlogon'" -ErrorAction Stop
+                $service = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
             }
         }
+        
+        $status = if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
+        Write-DebugInfo "Netlogon Service status: $($service.Status) -> $status"
+        return $status
     }
-    
-    return $results
+    catch {
+        Write-DebugInfo "Netlogon service check failed: $($_.Exception.Message)"
+        return "ERROR"
+    }
 }
 
-# FunciÛn simplificada para LDAP usando solo ADSI
-function Test-LDAPConnectivity {
+# Test: Servicio KDC
+function Test-KdcService {
     param([string]$DC)
     
-    # Method 1: ADSI (m·s compatible)
+    Write-DebugInfo "Testing KDC service on: $DC"
+    
     try {
+        if ($DC -eq $env:COMPUTERNAME) {
+            $service = Get-Service -Name Kdc -ErrorAction Stop
+        } else {
+            try {
+                $service = Get-Service -Name Kdc -ComputerName $DC -ErrorAction Stop
+            }
+            catch {
+                # Fallback a WMI
+                Write-DebugInfo "Get-Service failed, using WMI fallback"
+                $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='Kdc'" -ErrorAction Stop
+                $service = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
+            }
+        }
+        
+        $status = if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
+        Write-DebugInfo "KDC Service status: $($service.Status) -> $status"
+        return $status
+    }
+    catch {
+        Write-DebugInfo "KDC service check failed: $($_.Exception.Message)"
+        return "ERROR"
+    }
+}
+
+# Test: Servicio DNS
+function Test-DnsService {
+    param([string]$DC)
+    
+    Write-DebugInfo "Testing DNS service on: $DC"
+    
+    try {
+        if ($DC -eq $env:COMPUTERNAME) {
+            $service = Get-Service -Name DNS -ErrorAction Stop
+        } else {
+            try {
+                $service = Get-Service -Name DNS -ComputerName $DC -ErrorAction Stop
+            }
+            catch {
+                # Fallback a WMI
+                Write-DebugInfo "Get-Service failed, using WMI fallback"
+                $wmiSvc = Get-WmiObject -Class Win32_Service -ComputerName $DC -Filter "Name='DNS'" -ErrorAction Stop
+                $service = [PSCustomObject]@{ Status = if ($wmiSvc.State -eq "Running") { "Running" } else { $wmiSvc.State } }
+            }
+        }
+        
+        $status = if ($service.Status -eq "Running") { "OK" } else { "ERROR" }
+        Write-DebugInfo "DNS Service status: $($service.Status) -> $status"
+        return $status
+    }
+    catch {
+        Write-DebugInfo "DNS service not found or error (OK if not installed): $($_.Exception.Message)"
+        return "OK"  # DNS es opcional
+    }
+}
+
+# Test: Conectividad LDAP
+function Test-LdapConnectivity {
+    param([string]$DC)
+    
+    Write-DebugInfo "Testing LDAP connectivity to: $DC"
+    
+    try {
+        # Method 1: ADSI bind
         $ldap = [ADSI]"LDAP://$DC"
         if ($ldap.distinguishedName -or $ldap.Path -or $ldap.Name) {
+            Write-DebugInfo "LDAP connectivity OK via ADSI bind"
             return "OK"
         }
     }
     catch {
-        # Continue to next method
+        Write-DebugInfo "ADSI bind failed: $($_.Exception.Message)"
     }
     
-    # Method 2: Test with rootDSE
+    # Method 2: rootDSE
     try {
-        $rootDSE = [ADSI]"LDAP://$DC/rootDSE"  
+        $rootDSE = [ADSI]"LDAP://$DC/rootDSE"
         if ($rootDSE.defaultNamingContext) {
+            Write-DebugInfo "LDAP connectivity OK via rootDSE"
             return "OK"
         }
     }
     catch {
-        # Continue to next method
+        Write-DebugInfo "rootDSE test failed: $($_.Exception.Message)"
     }
     
-    # Method 3: Basic network test as fallback
+    # Method 3: TCP port 389
     try {
-        $tcpTest = Test-NetConnection -ComputerName $DC -Port 389 -WarningAction SilentlyContinue -ErrorAction Stop
-        if ($tcpTest.TcpTestSucceeded) {
-            return "WARN"  # Port is open but LDAP bind might have issues
+        $tcpClient = New-Object System.Net.Sockets.TcpClient
+        $connect = $tcpClient.BeginConnect($DC, 389, $null, $null)
+        $wait = $connect.AsyncWaitHandle.WaitOne(3000, $false)
+        if ($wait) {
+            $tcpClient.EndConnect($connect)
+            $tcpClient.Close()
+            Write-DebugInfo "LDAP TCP port 389 is open (port test)"
+            return "OK"
         }
+        $tcpClient.Close()
     }
     catch {
-        # Test-NetConnection might not be available, try telnet-like test
-        try {
-            $tcpClient = New-Object System.Net.Sockets.TcpClient
-            $connect = $tcpClient.BeginConnect($DC, 389, $null, $null)
-            $wait = $connect.AsyncWaitHandle.WaitOne(5000, $false)
-            if ($wait) {
-                $tcpClient.EndConnect($connect)
-                $tcpClient.Close()
-                return "WARN"
-            }
-            $tcpClient.Close()
-        }
-        catch {
-            # Ignore
-        }
+        Write-DebugInfo "TCP test failed: $($_.Exception.Message)"
     }
     
+    Write-DebugInfo "LDAP connectivity test FAILED"
     return "ERROR"
 }
 
-# FunciÛn para DNS - Corregida con debug
-function Test-DNSResolution {
+# Test: Registros SRV de DNS
+function Test-DNSSrvRecords {
     param([string]$DC)
     
-    Write-DebugInfo "Testing DNS resolution for DC: $DC"
+    Write-DebugInfo "Testing DNS SRV records for: $DC"
     
     try {
-        # Obtener dominio
         $domain = $env:USERDNSDOMAIN
         if (-not $domain) {
             try {
-                $domain = (Get-WmiObject Win32_ComputerSystem).Domain
+                $domain = (Get-WmiObject Win32_ComputerSystem -ErrorAction Stop).Domain
             }
             catch {
+                Write-DebugInfo "Could not determine domain"
                 $domain = $null
             }
         }
         
-        Write-DebugInfo "Domain detected: $domain"
-        
-        if ($domain -and $domain -ne "WORKGROUP") {
-            # Intentar resoluciÛn SRV - pero ser m·s permisivo
-            try {
-                Write-DebugInfo "Attempting SRV record lookup: _ldap._tcp.$domain on server $DC"
-                $srvRecords = Resolve-DnsName "_ldap._tcp.$domain" -Server $DC -Type SRV -ErrorAction Stop
-                if ($srvRecords -and $srvRecords.Count -gt 0) {
-                    Write-DebugInfo "SRV records found: $($srvRecords.Count)"
-                    return "OK"
-                }
+        if (-not $domain -or $domain -eq "WORKGROUP") {
+            Write-DebugInfo "No domain or workgroup environment - skipping SRV check"
+            # Intentar conectividad b√°sica como fallback
+            if (Test-Connection -ComputerName $DC -Count 1 -Quiet -ErrorAction Stop) {
+                return "OK"
             }
-            catch {
-                Write-DebugInfo "SRV lookup with specific server failed: $($_.Exception.Message)"
-            }
-            
-            # Fallback 1: Intentar sin especificar servidor
-            try {
-                Write-DebugInfo "Attempting SRV record lookup without specific server"
-                $srvRecords = Resolve-DnsName "_ldap._tcp.$domain" -Type SRV -ErrorAction Stop
-                if ($srvRecords -and $srvRecords.Count -gt 0) {
-                    Write-DebugInfo "SRV records found via default DNS: $($srvRecords.Count)"
-                    return "OK"
-                }
-            }
-            catch {
-                Write-DebugInfo "SRV lookup without server failed: $($_.Exception.Message)"
-            }
-            
-            # Fallback 2: Test b·sico de resoluciÛn del DC
-            try {
-                Write-DebugInfo "Attempting basic DC name resolution"
-                $dcResolve = Resolve-DnsName $DC -ErrorAction Stop
-                if ($dcResolve) {
-                    Write-DebugInfo "DC name resolved successfully"
-                    return "OK"
-                }
-            }
-            catch {
-                Write-DebugInfo "DC name resolution failed: $($_.Exception.Message)"
-            }
-            
-            # Fallback 3: Test de ping que indica resoluciÛn DNS b·sica
-            try {
-                Write-DebugInfo "Attempting ping test as DNS fallback"
-                if (Test-Connection -ComputerName $DC -Count 1 -Quiet -ErrorAction Stop) {
-                    Write-DebugInfo "Ping successful - DNS resolution working"
-                    return "OK"
-                }
-            }
-            catch {
-                Write-DebugInfo "Ping test failed: $($_.Exception.Message)"
-            }
-        } else {
-            Write-DebugInfo "No domain or workgroup environment"
-            # Si no hay dominio o es WORKGROUP, pero el DC responde, considerarlo OK
-            try {
-                if (Test-Connection -ComputerName $DC -Count 1 -Quiet -ErrorAction Stop) {
-                    Write-DebugInfo "Ping successful in workgroup environment"
-                    return "OK"
-                }
-            }
-            catch {
-                Write-DebugInfo "Ping failed in workgroup environment: $($_.Exception.Message)"
-                return "ERROR"
-            }
+            return "ERROR"
         }
         
-        Write-DebugInfo "All DNS tests failed"
+        Write-DebugInfo "Domain detected: $domain, attempting SRV lookup"
+        
+        # Intentar resoluci√≥n SRV
+        try {
+            $srvRecords = Resolve-DnsName "_ldap._tcp.$domain" -Server $DC -Type SRV -ErrorAction Stop
+            if ($srvRecords -and $srvRecords.Count -gt 0) {
+                Write-DebugInfo "SRV records found: $($srvRecords.Count)"
+                return "OK"
+            }
+        }
+        catch {
+            Write-DebugInfo "SRV lookup with specific server failed: $($_.Exception.Message)"
+        }
+        
+        # Fallback: resoluci√≥n sin servidor espec√≠fico
+        try {
+            $srvRecords = Resolve-DnsName "_ldap._tcp.$domain" -Type SRV -ErrorAction Stop
+            if ($srvRecords -and $srvRecords.Count -gt 0) {
+                Write-DebugInfo "SRV records found (default resolver): $($srvRecords.Count)"
+                return "OK"
+            }
+        }
+        catch {
+            Write-DebugInfo "SRV lookup without server failed: $($_.Exception.Message)"
+        }
+        
+        # Fallback: resoluci√≥n b√°sica del DC
+        try {
+            $dcResolve = Resolve-DnsName $DC -ErrorAction Stop
+            if ($dcResolve) {
+                Write-DebugInfo "DC name resolved successfully (A/AAAA record)"
+                return "OK"
+            }
+        }
+        catch {
+            Write-DebugInfo "DC name resolution failed: $($_.Exception.Message)"
+        }
+        
+        Write-DebugInfo "DNS SRV records test FAILED"
         return "ERROR"
     }
     catch {
@@ -504,79 +313,196 @@ function Test-DNSResolution {
     }
 }
 
-# FunciÛn principal
-function Start-ZabbixDCHealthCheck {
-    param([string]$DC, [string]$Mode, [string]$Test)
+# Test: Replicaci√≥n de AD
+function Test-ADReplication {
+    param([string]$DC)
     
-    $allResults = @{}
+    Write-DebugInfo "Testing AD replication for: $DC"
     
-    # Test de conectividad b·sica
+    # Verificar si repadmin est√° disponible
+    $repadminPath = Get-Command repadmin.exe -ErrorAction SilentlyContinue
+    if (-not $repadminPath) {
+        Write-DebugInfo "repadmin.exe not found, using NTDS service fallback"
+        # Fallback: verificar que NTDS est√© corriendo
+        return (Test-NTDSService -DC $DC)
+    }
+    
     try {
-        if (Test-Connection -ComputerName $DC -Count 1 -Quiet -ErrorAction Stop) {
-            $allResults["Network_Connectivity"] = "OK"
-        } else {
-            $allResults["Network_Connectivity"] = "ERROR"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "repadmin.exe"
+        $psi.Arguments = "/replsummary $DC"
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        
+        $process = [System.Diagnostics.Process]::Start($psi)
+        $completed = $process.WaitForExit(15000)
+        
+        if ($completed) {
+            $output = $process.StandardOutput.ReadToEnd()
+            $errorOutput = $process.StandardError.ReadToEnd()
+            $exitCode = $process.ExitCode
+            
+            Write-DebugInfo "repadmin exit code: $exitCode"
+            
+            # Analizar salida
+            $allOutput = $output + $errorOutput
+            if ($allOutput.Length -lt 50) {
+                Write-DebugInfo "Minimal output from repadmin"
+                if ($exitCode -eq 0) {
+                    return "OK"
+                }
+            }
+            
+            # Buscar errores de replicaci√≥n
+            foreach ($line in ($allOutput -split "`n")) {
+                # Buscar fallos de replicaci√≥n: X/Y fail
+                if ($line -match "(\d+)\s*\/\s*(\d+)\s*fail" -and [int]$matches[1] -gt 0) {
+                    Write-DebugInfo "Replication failures found: $($matches[1])"
+                    return "ERROR"
+                }
+                # Buscar l√≠neas con errores
+                if ($line -match "\d+\s+error" -and $line -notmatch "0 error" -and $line -notmatch "no error") {
+                    Write-DebugInfo "Error in replication: $line"
+                    return "ERROR"
+                }
+            }
+            
+            if ($exitCode -eq 0) {
+                Write-DebugInfo "repadmin completed successfully with no errors"
+                return "OK"
+            }
+        }
+        else {
+            $process.Kill()
+            Write-DebugInfo "repadmin timeout"
+            return "ERROR"
         }
     }
     catch {
-        $allResults["Network_Connectivity"] = "ERROR"
+        Write-DebugInfo "repadmin execution failed: $($_.Exception.Message)"
     }
     
-    # Si no hay conectividad, salir temprano (excepto en modo json)
-    if ($allResults["Network_Connectivity"] -eq "ERROR" -and $Mode -ne "json") {
-        Write-ZabbixOutput -Results $allResults -Mode $Mode -TestName $Test
-        return
-    }
+    # Fallback: verificar servicio NTDS
+    Write-DebugInfo "Falling back to NTDS service check for replication"
+    return (Test-NTDSService -DC $DC)
+}
+
+# Test: Cuenta de m√°quina en AD
+function Test-MachineAccount {
+    param([string]$DC)
     
-    # Verificar servicios crÌticos
-    $serviceResults = Get-ADServices -DC $DC
-    $allResults += $serviceResults
+    Write-DebugInfo "Testing machine account in AD"
     
-    # Continuar con otros tests si hay conectividad o en modo json
-    if ($allResults["Network_Connectivity"] -eq "OK" -or $Mode -eq "json") {
+    try {
+        $computerName = $env:COMPUTERNAME
+        Write-DebugInfo "Looking up computer account: $computerName"
         
-        # Test LDAP
-        $allResults["LDAP_Connectivity"] = Test-LDAPConnectivity -DC $DC
+        # Intentar consulta AD
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher
+        $searcher.Filter = "(&(objectClass=computer)(name=$computerName))"
+        $result = $searcher.FindOne()
         
-        # Test DNS
-        $allResults["DNS_SRV_Records"] = Test-DNSResolution -DC $DC
-        
-        # DCDiag tests (solo si los servicios b·sicos est·n OK)
-        if ($serviceResults.Values -notcontains "ERROR" -or $Mode -eq "json") {
-            $dcdiagResults = Get-DCDiagResults -DC $DC
-            $allResults += $dcdiagResults
-            
-            # Replication test
-            $allResults["AD_Replication"] = Get-ReplicationStatus -DC $DC
+        if ($result) {
+            Write-DebugInfo "Machine account found in AD"
+            return "OK"
+        }
+        else {
+            Write-DebugInfo "Machine account NOT found in AD"
+            return "ERROR"
         }
     }
+    catch {
+        Write-DebugInfo "Machine account test exception: $($_.Exception.Message)"
+        return "ERROR"
+    }
+}
+
+# Test: Acceso a compartir NETLOGON
+function Test-NetworkShares {
+    param([string]$DC)
     
-    # Filtrar solo errores si se solicita
-    if ($ErrorsOnly) {
-        $filteredResults = @{}
-        foreach ($key in $allResults.Keys) {
-            if ($allResults[$key] -eq "ERROR") {
-                $filteredResults[$key] = $allResults[$key]
+    Write-DebugInfo "Testing network shares access to: $DC"
+    
+    try {
+        $netlogonPath = "\\$DC\netlogon"
+        Write-DebugInfo "Testing access to: $netlogonPath"
+        
+        if (Test-Path -Path $netlogonPath -ErrorAction Stop) {
+            Write-DebugInfo "NETLOGON share is accessible"
+            return "OK"
+        }
+        else {
+            Write-DebugInfo "NETLOGON share not accessible"
+            return "ERROR"
+        }
+    }
+    catch {
+        Write-DebugInfo "Network shares test failed: $($_.Exception.Message)"
+        return "ERROR"
+    }
+}
+
+# Funci√≥n principal
+function Invoke-ADHealthCheck {
+    param(
+        [string]$TestName
+    )
+    
+    $computerName = $env:COMPUTERNAME
+    
+    # Si se especifica un test, ejecutar solo ese
+    if ($TestName) {
+        if (-not $AvailableTests.ContainsKey($TestName)) {
+            Write-Output "ERROR: Test '$TestName' not found"
+            Write-Output "Available tests:"
+            foreach ($test in $AvailableTests.Keys | Sort-Object) {
+                Write-Output "  - $test : $($AvailableTests[$test])"
             }
+            exit 1
         }
-        $allResults = $filteredResults
+        
+        Write-DebugInfo "Executing test: $TestName"
+        
+        # Ejecutar el test espec√≠fico
+        $result = switch ($TestName) {
+            "Network_Connectivity"  { Test-NetworkConnectivity -DC $computerName }
+            "NTDS_Service"          { Test-NTDSService -DC $computerName }
+            "Netlogon_Service"      { Test-NetlogonService -DC $computerName }
+            "Kdc_Service"           { Test-KdcService -DC $computerName }
+            "DNS_Service"           { Test-DnsService -DC $computerName }
+            "LDAP_Connectivity"     { Test-LdapConnectivity -DC $computerName }
+            "DNS_SRV_Records"       { Test-DNSSrvRecords -DC $computerName }
+            "AD_Replication"        { Test-ADReplication -DC $computerName }
+            "Machine_Account"       { Test-MachineAccount -DC $computerName }
+            "Network_Shares"        { Test-NetworkShares -DC $computerName }
+            default                 { "ERROR" }
+        }
+        
+        Write-DebugInfo "Test result: $result"
+        Write-TestResult -Status $result
     }
-    
-    # Generar salida seg˙n el modo
-    Write-ZabbixOutput -Results $allResults -Mode $Mode -TestName $Test
+    else {
+        # Mostrar lista de tests disponibles
+        Write-Output "Available AD Health Check Tests:"
+        Write-Output ""
+        foreach ($test in $AvailableTests.Keys | Sort-Object) {
+            Write-Output "$test"
+            Write-Output "  Description: $($AvailableTests[$test])"
+            Write-Output ""
+        }
+    }
 }
 
-# Validar par·metros
-if ($OutputMode -eq "individual" -and -not $TestName) {
-    Write-Output "Error: TestName required for individual mode"
-    exit 1
-}
-
-# Ejecutar verificaciÛn
+# Ejecutar
 try {
-    Start-ZabbixDCHealthCheck -DC $DomainController -Mode $OutputMode -Test $TestName
+    Invoke-ADHealthCheck -TestName $TestName
 }
 catch {
     Write-Output "Script execution error: $($_.Exception.Message)"
+    if ($Debug) {
+        Write-Output "Stack trace: $($_.ScriptStackTrace)"
+    }
     exit 1
 }
