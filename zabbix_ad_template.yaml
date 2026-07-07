@@ -1,0 +1,88 @@
+zabbix_export:
+  version: '7.4'
+  template_groups:
+    - uuid: 2068313050a1476a9c1825ab2a441ecf
+      name: Templates/DGSIAF
+  templates:
+    - uuid: 115c31d90e774365bb03689fcd9a89bf
+      template: TEMPLATE-windows_server-domain_controller
+      name: TEMPLATE-windows_server-domain_controller
+      templates:
+        - name: TEMPLATE-windows_server
+      groups:
+        - name: Templates/DGSIAF
+      items:
+        - uuid: 2ffaeaaa4c1844c0ac254b2e07a61cd9
+          name: 'AD - Número total de errores encontrados en el DC'
+          key: dc.health.error.count
+          delay: 10m
+          description: 'Número total de errores encontrados.'
+          timeout: 15s
+          triggers:
+            - uuid: 9535f02e453341ebb9bf63cb1ddadb51
+              expression: last(/TEMPLATE-windows_server-domain_controller/dc.health.error.count)>3
+              name: 'Se detectaron más de 3 errores críticos en el DC'
+              priority: HIGH
+              description: 'Se detectaron problemas en el Domain Controller.'
+        - uuid: b7e0be872d2b498882f26da141dca40b
+          name: 'AD - Lista de tests con errores en el DC'
+          key: dc.health.errors
+          delay: 10m
+          value_type: TEXT
+          description: 'Lista de tests con errores.'
+          timeout: 15s
+        - uuid: ea67c32b30524cb3a8713d02fb5b14c9
+          name: 'AD - Estado general del DC'
+          key: dc.health.summary
+          delay: 2m
+          description: 'Estado general del DC (0=OK, 1=PROBLEMS)'
+          valuemap:
+            name: 'Estado General del DC'
+          timeout: 15s
+          triggers:
+            - uuid: ae8e4bb043434eea9cba223c7ff46041
+              expression: last(/TEMPLATE-windows_server-domain_controller/dc.health.summary)=1
+              name: 'Se detectaron problemas en el Domain Controller'
+              priority: HIGH
+              description: 'Se detectaron problemas en el Domain Controller.'
+      discovery_rules:
+        - uuid: b1e6f56821764502aec295c5b53c947e
+          name: 'Domain Controller Tests Discovery'
+          key: dc.health.discovery
+          delay: 1h
+          filter:
+            conditions:
+              - macro: '{#TESTNAME}'
+                value: '.*'
+          item_prototypes:
+            - uuid: 1e918cf248e94140bb5bb8146875aa75
+              name: 'AD - Estado del test {#TESTNAME}'
+              key: 'dc.health.test[{#TESTNAME}]'
+              delay: 10m
+              description: 'Estado del test {#TESTNAME} (0=OK, 1=ERROR, -1=NOT_FOUND)'
+              valuemap:
+                name: 'Estado del DC Test'
+              timeout: 30s
+              trigger_prototypes:
+                - uuid: a35be4cb399549798e433d5fe25c0d13
+                  expression: 'last(/TEMPLATE-windows_server-domain_controller/dc.health.test[{#TESTNAME}])=1'
+                  name: 'Servicio crítico de AD falló: {#TESTNAME}'
+                  priority: DISASTER
+          timeout: 15s
+      valuemaps:
+        - uuid: dae6d346092e46088a01d87fe0fcb3ac
+          name: 'Estado del DC Test'
+          mappings:
+            - value: '0'
+              newvalue: OK
+            - value: '1'
+              newvalue: ERROR
+            - value: '-1'
+              newvalue: NOT_FOUND
+        - uuid: f451980da20242beb91527fcc2d83319
+          name: 'Estado General del DC'
+          mappings:
+            - value: '0'
+              newvalue: OK
+            - value: '1'
+              newvalue: PROBLEM
